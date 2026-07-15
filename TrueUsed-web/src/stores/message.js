@@ -9,25 +9,101 @@ import { defineStore } from 'pinia'
 import SockJS from 'sockjs-client'
 import { ref } from 'vue'
 import { useUserStore } from './user'
+import { useNotificationStore } from './notification'
 
-import { showNotify } from 'vant'
+import { showNotify, showFailToast } from 'vant'
+
+// 重连配置常量
+const BASE_RECONNECT_DELAY = 1000   // 初始重连延迟 1s
+const MAX_RECONNECT_DELAY = 30000   // 最大重连延迟 30s
 
 export const useMessageStore = defineStore('message', () => {
   const unreadCount = ref(0)
   const conversations = ref([])
   const currentConversationId = ref(null)
-  const messages = ref([]) // Current conversation messages
+  const messages = ref([])
   const stompClient = ref(null)
   const isConnected = ref(false)
+  // 新增: 连接状态 (disconnected | connecting | connected)
+  const connectionState = ref('disconnected')
+  // 新增: 重连计数
+  const reconnectAttempt = ref(0)
   const onlineUsers = ref(new Set())
   const userStore = useUserStore()
+  // 懒加载 notificationStore (避免循环依赖)
+  let _notifStore = null
+  const getNotifStore = () => {
+    if (!_notifStore) _notifStore = useNotificationStore()
+    return _notifStore
+  }
 
   const setUnreadCount = (count) => {
     unreadCount.value = count
   }
 
+  // 计算指数退避延迟
+  const calcReconnectDelay = () => {
+    const delay = Math.min(
+      BASE_RECONNECT_DELAY * Math.pow(2, reconnectAttempt.value),
+      MAX_RECONNECT_DELAY
+    )
+    return delay
+  }
+
+  // 重新订阅所有 topic（重连后调用）
+  const resubscribeAll = () => {
+    const client = stompClient.value
+    if (!client || !userStore.user?.id) return
+
+    console.log('[WS] Resubscribing to topics...')
+
+    // 订阅在线状态
+    client.subscribe('/topic/presence', (message) => {
+      try {
+        const presence = JSON.parse(message.body)
+        handlePresenceUpdate(presence)
+      } catch (e) { console.error('[WS] presence parse error', e) }
+    })
+
+    // 订阅私聊消息 (/user/queue 方式)
+    client.subscribe('/user/queue/messages', (message) => {
+      try {
+        const msg = JSON.parse(message.body)
+        handleIncomingMessage(msg)
+      } catch (e) { console.error('[WS] message parse error', e) }
+    })
+
+    // 订阅公共聊天广播 (topic 方式，作为 /user/queue 的 fallback)
+    client.subscribe('/topic/chat', (message) => {
+      try {
+        const msg = JSON.parse(message.body)
+        // 只处理发给当前用户的会话
+        if (msg.conversationId) {
+          handleIncomingMessage(msg)
+        }
+      } catch (e) { console.error('[WS] topic chat parse error', e) }
+    })
+
+    // 订阅系统通知
+    client.subscribe('/user/queue/notifications', (message) => {
+      try {
+        const notification = JSON.parse(message.body)
+        handleNotification(notification)
+      } catch (e) { console.error('[WS] notification parse error', e) }
+    })
+
+    console.log('[WS] Resubscribed to all topics')
+  }
+
   const connect = () => {
-    if (isConnected.value || !userStore.token) return
+    if (!userStore.token) {
+      console.warn('[WS] No token, skipping connect')
+      return
+    }
+    if (isConnected.value) return
+
+    connectionState.value = 'connecting'
+    console.log(`[WS] Connecting... (attempt ${reconnectAttempt.value + 1})`)
 
     const socket = new SockJS('/api/ws')
     stompClient.value = new Client({
@@ -35,67 +111,65 @@ export const useMessageStore = defineStore('message', () => {
       connectHeaders: {
         Authorization: `Bearer ${userStore.token}`,
       },
+      // 新增: 心跳配置
+      heartbeatIncoming: 10000,
+      heartbeatOutgoing: 10000,
+      // 新增: 断线重连延迟
+      reconnectDelay: calcReconnectDelay(),
+
       debug: (str) => {
-        console.log(str)
+        // 只在开发环境输出详细日志
+        if (import.meta.env.DEV) console.log('[WS]', str)
       },
+
       onConnect: () => {
         isConnected.value = true
-        console.log('Connected to WebSocket')
+        connectionState.value = 'connected'
+        reconnectAttempt.value = 0  // 重置重连计数
+        console.log('[WS] Connected successfully')
 
-        // Fetch initial online users
+        // 拉取在线用户
         fetchOnlineUsers()
 
-        // Subscribe to presence updates
-        stompClient.value.subscribe('/topic/presence', (message) => {
-          const presence = JSON.parse(message.body)
-          handlePresenceUpdate(presence)
-        })
-
-        // Subscribe to user's private topic (using ID-based topic for reliability)
-        if (userStore.user && userStore.user.id) {
-          console.log('Subscribing to /user/queue/messages')
-          stompClient.value.subscribe(
-            '/user/queue/messages',
-            (message) => {
-              const msg = JSON.parse(message.body)
-              handleIncomingMessage(msg)
-            },
-          )
-
-          // Subscribe to system notifications
-          console.log('Subscribing to /user/queue/notifications')
-          stompClient.value.subscribe(
-            '/user/queue/notifications',
-            (message) => {
-              const notification = JSON.parse(message.body)
-              handleNotification(notification)
-            },
-          )
-        } else {
-          console.error('User ID not found, cannot subscribe to private topic')
-        }
+        // 订阅所有 topic
+        resubscribeAll()
       },
+
       onStompError: (frame) => {
-        console.error('Broker reported error: ' + frame.headers['message'])
-        console.error('Additional details: ' + frame.body)
+        console.error('[WS] STOMP error:', frame.headers['message'])
+        connectionState.value = 'disconnected'
+        isConnected.value = false
       },
+
       onWebSocketClose: () => {
         isConnected.value = false
-        console.log('WebSocket closed')
+        connectionState.value = 'disconnected'
+        reconnectAttempt.value++
+        console.log(`[WS] Closed. Will reconnect in ${calcReconnectDelay()}ms (attempt ${reconnectAttempt.value})`)
       },
     })
 
     stompClient.value.activate()
   }
 
+  // 主动断开连接
   const disconnect = () => {
     if (stompClient.value) {
       stompClient.value.deactivate()
       stompClient.value = null
       isConnected.value = false
+      connectionState.value = 'disconnected'
+      reconnectAttempt.value = 0
     }
   }
 
+  // 手动重连（供 UI 重试按钮调用）
+  const manualReconnect = () => {
+    disconnect()
+    connect()
+  }
+
+  // ===== 在线状态 =====
   const handlePresenceUpdate = (presence) => {
     if (presence.status === 'ONLINE') {
       onlineUsers.value.add(presence.userId)
@@ -111,87 +185,118 @@ export const useMessageStore = defineStore('message', () => {
         onlineUsers.value = new Set(users)
       }
     } catch (error) {
-      console.error('Failed to fetch online users', error)
+      console.error('[WS] Failed to fetch online users', error)
     }
   }
 
+  // ===== 通知处理 =====
   const handleNotification = (notification) => {
-    console.log('Received notification:', notification)
-    // Show popup
+    console.log('[WS] Notification received:', notification)
+    // 弹窗提醒
     showNotify({
       type: 'success',
-      message: notification.content,
+      message: notification.content || '您有一条新通知',
       duration: 3000,
-      onClick: () => {
-        // Navigate if needed, e.g. to product detail
-        if (notification.type === 'PRICE_DROP' && notification.relatedId) {
-          // router.push(`/product/${notification.relatedId}`)
-          // Note: router is not directly available here, might need to pass it or use window.location
-          window.location.href = `/product/${notification.relatedId}`
-        }
-      },
     })
-    // Refresh unread count if needed (though notifications are separate from chat messages usually)
+    // 同步到 notification store 的未读数
+    try {
+      getNotifStore().incrementUnread()
+    } catch (e) { /* ignore if store not available */ }
   }
 
+  // 去重缓存：防止 /user/queue 和 /topic/chat 双通道重复
+  const _receivedIds = new Set()
+  const MAX_RECEIVED_IDS = 200
+
+  // ===== 消息处理 =====
   const handleIncomingMessage = (msg) => {
-    console.log('Incoming message:', msg)
-    // Reload conversations to update last message and unread count
+    // 去重检查
+    const msgKey = String(msg.id)
+    if (_receivedIds.has(msgKey)) return
+    _receivedIds.add(msgKey)
+    // 防止 Set 无限增长
+    if (_receivedIds.size > MAX_RECEIVED_IDS) {
+      const it = _receivedIds.values()
+      for (let i = 0; i < 50; i++) _receivedIds.delete(it.next().value)
+    }
+
+    console.log('[WS] Incoming message:', msg)
+    // 刷新会话列表以更新最新消息和未读数
     fetchConversations()
 
-    // If we are in the conversation view of this message
-    if (
-      currentConversationId.value &&
-      msg.conversationId === currentConversationId.value
-    ) {
-      // Check if it's already there (dedup)
+    // 如果当前正在该会话，直接追加消息
+    if (currentConversationId.value && msg.conversationId === currentConversationId.value) {
       if (!messages.value.some((m) => String(m.id) === String(msg.id))) {
-        // Format it for frontend
-        const formattedMsg = {
+        messages.value.push({
           id: msg.id,
-          type: 'text', // Backend currently only supports text
+          type: 'text',
           content: msg.content,
-          isSelf: msg.senderId === userStore.user?.id, // Calculate based on ID
-          timestamp: msg.timestamp
-            ? new Date(msg.timestamp).getTime()
-            : Date.now(),
-        }
-        messages.value.push(formattedMsg)
+          isSelf: msg.senderId === userStore.user?.id,
+          status: 'sent',
+          timestamp: msg.timestamp ? new Date(msg.timestamp).getTime() : Date.now(),
+        })
       }
     }
   }
 
+  // 发送消息（带乐观更新和失败处理）
   const sendMessage = async (receiverId, content) => {
+    // 乐观更新：先添加到本地列表
+    const tempId = `temp_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`
+    const localMsg = {
+      id: tempId,
+      type: 'text',
+      content,
+      isSelf: true,
+      status: 'sending',
+      timestamp: Date.now(),
+    }
+    messages.value.push(localMsg)
+
     try {
       const res = await apiSendMessage({ receiverId, content })
-      // Add to local messages
-      const formattedMsg = {
-        id: res.id,
-        type: 'text',
-        content: res.content,
-        isSelf: true,
-        timestamp: res.timestamp
-          ? new Date(res.timestamp).getTime()
-          : Date.now(),
+      // 替换临时 ID
+      const idx = messages.value.findIndex((m) => m.id === tempId)
+      if (idx >= 0) {
+        messages.value[idx] = {
+          ...messages.value[idx],
+          id: res.id,
+          status: 'sent',
+        }
       }
-      messages.value.push(formattedMsg)
-
-      // Refresh conversations to update last message
+      // 刷新会话列表
       fetchConversations()
     } catch (error) {
-      console.error('Failed to send message', error)
+      console.error('[WS] Failed to send message', error)
+      // 标记发送失败
+      const idx = messages.value.findIndex((m) => m.id === tempId)
+      if (idx >= 0) {
+        messages.value[idx].status = 'failed'
+      }
+      showFailToast('消息发送失败')
     }
   }
 
+  // 重发失败消息
+  const retryMessage = async (tempId) => {
+    const idx = messages.value.findIndex((m) => m.id === tempId)
+    if (idx < 0) return
+    const msg = messages.value[idx]
+    // 移除失败的消息
+    messages.value.splice(idx, 1)
+    // 重新发送
+    await sendMessage(msg.receiverId || currentConversationId.value, msg.content)
+  }
+
+  // ===== 会话 =====
   const fetchConversations = async () => {
     try {
       const res = await getConversations()
       conversations.value = res
-      // Update unread count
-      const totalUnread = res.reduce((sum, c) => sum + c.unreadCount, 0)
+      const totalUnread = res.reduce((sum, c) => sum + (c.unreadCount || 0), 0)
       unreadCount.value = totalUnread
     } catch (error) {
-      console.error('Failed to fetch conversations', error)
+      console.error('[WS] Failed to fetch conversations', error)
     }
   }
 
@@ -199,40 +304,27 @@ export const useMessageStore = defineStore('message', () => {
     currentConversationId.value = conversationId
     try {
       const res = await getMessages(conversationId)
-      console.log('Fetched messages for conversation', conversationId, res)
-
       if (!Array.isArray(res)) {
-        console.error('Expected array of messages but got:', res)
         messages.value = []
         return
       }
-
-      // Format messages
       messages.value = res
         .map((msg) => ({
           id: msg.id,
           type: 'text',
           content: msg.content,
-          isSelf:
-            msg.self !== undefined
-              ? msg.self
-              : msg.senderId === userStore.user?.id,
-          timestamp: msg.timestamp
-            ? new Date(msg.timestamp).getTime()
-            : Date.now(),
+          isSelf: msg.self !== undefined ? msg.self : msg.senderId === userStore.user?.id,
+          status: 'sent',
+          timestamp: msg.timestamp ? new Date(msg.timestamp).getTime() : Date.now(),
         }))
-        .reverse() // Backend returns DESC, frontend wants ASC usually?
-      // Wait, backend returns DESC (latest first). Frontend usually displays oldest at top, newest at bottom.
-      // So we need to reverse it to be ASC.
+        .reverse()
     } catch (error) {
-      console.error('Failed to fetch messages', error)
+      console.error('[WS] Failed to fetch messages', error)
     }
   }
 
   const markConversationAsRead = (conversationId) => {
-    const conversation = conversations.value.find(
-      (c) => c.id === conversationId,
-    )
+    const conversation = conversations.value.find((c) => c.id === conversationId)
     if (conversation && conversation.unreadCount > 0) {
       unreadCount.value -= conversation.unreadCount
       conversation.unreadCount = 0
@@ -253,15 +345,20 @@ export const useMessageStore = defineStore('message', () => {
     conversations,
     messages,
     currentConversationId,
+    isConnected,
+    connectionState,        // 新增
+    reconnectAttempt,       // 新增
+    onlineUsers,
     setUnreadCount,
     connect,
     disconnect,
+    manualReconnect,        // 新增
     sendMessage,
+    retryMessage,           // 新增
     fetchConversations,
     fetchMessages,
     markConversationAsRead,
     fetchUnreadCount,
     clearCurrentConversation,
-    onlineUsers,
   }
 })

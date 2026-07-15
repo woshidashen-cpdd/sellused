@@ -42,7 +42,9 @@ const notificationStore = useNotificationStore()
 const refreshing = ref(false)
 
 const onLoad = () => {
-    notificationStore.fetchNotifications()
+    notificationStore.fetchNotifications().catch(() => {
+        showToast('加载失败，下拉重试')
+    })
 }
 
 const onRefresh = async () => {

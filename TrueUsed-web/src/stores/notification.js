@@ -15,6 +15,21 @@ export const useNotificationStore = defineStore('notification', () => {
   const page = ref(0)
   const size = ref(20)
 
+  // 新增: 供 WebSocket 通知实时自增未读数
+  const incrementUnread = () => {
+    unreadCount.value++
+  }
+
+  // 新增: 供 WebSocket 连接恢复后重新同步
+  const syncUnreadFromServer = async () => {
+    try {
+      const count = await getUnreadCount()
+      unreadCount.value = count
+    } catch (error) {
+      console.error('Failed to sync unread count', error)
+    }
+  }
+
   const fetchUnreadCount = async () => {
     try {
       const res = await getUnreadCount()
@@ -36,7 +51,7 @@ export const useNotificationStore = defineStore('notification', () => {
     loading.value = true
     try {
       const res = await getNotifications({ page: page.value, size: size.value })
-      const newItems = res.content
+      const newItems = res.content || []
       notifications.value.push(...newItems)
 
       page.value++
@@ -83,5 +98,7 @@ export const useNotificationStore = defineStore('notification', () => {
     fetchNotifications,
     markRead,
     markAllRead,
+    incrementUnread,        // 新增
+    syncUnreadFromServer,   // 新增
   }
 })

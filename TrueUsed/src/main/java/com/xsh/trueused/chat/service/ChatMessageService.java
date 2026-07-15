@@ -60,38 +60,33 @@ public class ChatMessageService {
         session.setLastMessageContent(content);
         session.setLastMessageTime(savedMessage.getCreatedAt());
 
-        // Check if receiver is online
-        boolean isReceiverOnline = userRegistry.getUser(receiver.getUsername()) != null;
-
-        // Debug log for online users
-        log.info("Checking online status for: {}. Is Online: {}", receiver.getUsername(), isReceiverOnline);
-        log.info("Current online users: {}", userRegistry.getUsers().stream()
-                .map(u -> u.getName())
-                .collect(Collectors.toList()));
-
-        // Only increment unread count if receiver is OFFLINE
-        if (!isReceiverOnline) {
-            if (session.getUserA().getId().equals(senderId)) {
-                session.setUnreadCountB(session.getUnreadCountB() + 1);
-            } else {
-                session.setUnreadCountA(session.getUnreadCountA() + 1);
-            }
+        // Always increment unread count for receiver
+        if (session.getUserA().getId().equals(senderId)) {
+            session.setUnreadCountB(session.getUnreadCountB() + 1);
+        } else {
+            session.setUnreadCountA(session.getUnreadCountA() + 1);
         }
 
         chatSessionRepository.save(session);
-        log.info("ChatSession updated. Receiver online: {}", isReceiverOnline);
 
         ChatMessageDTO messageDTO = convertToDTO(savedMessage, senderId);
 
-        if (isReceiverOnline) {
-            // Real-time push to receiver
+        // Push to receiver's private queue
+        try {
             messagingTemplate.convertAndSendToUser(
                     receiver.getUsername(),
                     "/queue/messages",
                     messageDTO);
-            log.info("Message pushed to online user: {}", receiver.getUsername());
-        } else {
-            log.info("User {} is offline, message saved but not pushed", receiver.getUsername());
+            log.info("WS push to /user/{}/queue/messages", receiver.getUsername());
+        } catch (Exception e) {
+            log.warn("WS push failed for {}: {}", receiver.getUsername(), e.getMessage());
+        }
+        // Also broadcast to /topic/chat as fallback (frontend filters by conversationId)
+        try {
+            messagingTemplate.convertAndSend("/topic/chat", messageDTO);
+            log.info("WS broadcast to /topic/chat");
+        } catch (Exception e) {
+            log.warn("WS broadcast failed: {}", e.getMessage());
         }
 
         return messageDTO;

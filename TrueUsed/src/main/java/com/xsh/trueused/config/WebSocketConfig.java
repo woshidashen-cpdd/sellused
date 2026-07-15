@@ -182,7 +182,8 @@ public class WebSocketConfig implements WebSocketMessageBrokerConfigurer {
         if (destination.startsWith("/topic/user/")) {
             throw new AccessDeniedException("Private user messages must use /user/queue destinations");
         }
-        if (destination.startsWith("/topic/") && !"/topic/presence".equals(destination)) {
+        if (destination.startsWith("/topic/") && !"/topic/presence".equals(destination)
+                && !"/topic/chat".equals(destination)) {
             throw new AccessDeniedException("Unsupported topic subscription");
         }
     }

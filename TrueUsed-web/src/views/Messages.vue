@@ -6,16 +6,21 @@ import { useUserStore } from '@/stores/user';
 import { resolveAvatar } from '@/utils/avatar';
 import { normalizeProductTrade } from '@/utils/productTrade';
 import {
+    AlertTriangle,
     Bell,
     Clock3,
     MessageSquare,
+    RefreshCw,
     Search,
     Send,
     ShieldCheck,
     Sparkles,
     Store,
-    UserRound
+    UserRound,
+    Wifi,
+    WifiOff
 } from 'lucide-vue-next';
+import { showLoadingToast, closeToast, showToast } from 'vant';
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 
@@ -30,6 +35,9 @@ const messagesContainer = ref(null);
 const activeChatId = ref(null);
 const linkedProduct = ref(null);
 const linkedProductLoading = ref(false);
+// 新增: 会话加载状态
+const conversationsLoading = ref(false);
+const conversationsError = ref(false);
 
 const quickReplies = ['还在吗？', '支持平台验货吗？', '什么时候可以发货？', '成色细节能再拍一下吗？', '价格还有空间吗？'];
 
@@ -71,6 +79,7 @@ const messages = computed(() => {
         id: message.id,
         type: message.isSelf ? 'me' : 'other',
         content: message.content,
+        status: message.status || 'sent',
         time: formatTime(message.timestamp)
     }));
 });
@@ -300,17 +309,56 @@ watch(() => messageStore.messages.length, () => {
     scrollToBottom();
 });
 
+async function loadConversations() {
+    conversationsLoading.value = true;
+    conversationsError.value = false;
+    try {
+        await messageStore.fetchConversations();
+    } catch (e) {
+        conversationsError.value = true;
+    } finally {
+        conversationsLoading.value = false;
+    }
+}
+
+// 新增: 定时轮询刷新 (2分钟一次，作为 WebSocket 推送的兜底)
+const POLL_INTERVAL = 2 * 60 * 1000  // 2分钟
+let pollTimer = null
+
+function startPolling() {
+    stopPolling()
+    pollTimer = setInterval(async () => {
+        // 静默刷新，不显示 loading 状态
+        try {
+            await messageStore.fetchConversations()
+            // 如果正在会话中，也刷新当前消息
+            if (messageStore.currentConversationId) {
+                await messageStore.fetchMessages(messageStore.currentConversationId)
+            }
+        } catch (e) { /* 静默失败 */ }
+    }, POLL_INTERVAL)
+}
+
+function stopPolling() {
+    if (pollTimer) {
+        clearInterval(pollTimer)
+        pollTimer = null
+    }
+}
+
 onMounted(async () => {
     messageStore.connect();
     await Promise.all([
-        messageStore.fetchConversations(),
+        loadConversations(),
         loadLinkedProduct()
     ]);
     await syncConversationFromRoute();
+    startPolling();  // 启动定时刷新
 });
 
 onUnmounted(() => {
     messageStore.clearCurrentConversation();
+    stopPolling();  // 清除定时器
 });
 </script>
 
@@ -343,6 +391,26 @@ onUnmounted(() => {
                     </div>
                 </div>
             </section>
+
+            <!-- 连接状态横幅 (P0-1 新增) -->
+            <div v-if="messageStore.connectionState === 'disconnected'"
+                class="mx-auto mt-4 max-w-[1480px] rounded-2xl border border-amber-200 bg-amber-50 px-6 py-3 flex items-center justify-between">
+                <div class="flex items-center gap-2 text-sm text-amber-800">
+                    <WifiOff :size="16" />
+                    <span class="font-semibold">WebSocket 连接已断开</span>
+                    <span class="text-amber-600">实时消息不可用，请检查网络</span>
+                </div>
+                <button @click="messageStore.manualReconnect()"
+                    class="inline-flex items-center gap-1.5 rounded-full bg-amber-200 px-4 py-1.5 text-sm font-semibold text-amber-800 hover:bg-amber-300 transition-colors">
+                    <RefreshCw :size="14" />
+                    手动重连
+                </button>
+            </div>
+            <div v-else-if="messageStore.connectionState === 'connecting'"
+                class="mx-auto mt-4 max-w-[1480px] rounded-2xl border border-sky-200 bg-sky-50 px-6 py-3 flex items-center gap-2 text-sm text-sky-700">
+                <Wifi :size="16" class="animate-pulse" />
+                <span class="font-semibold">正在连接WebSocket...</span>
+            </div>
 
             <section class="mt-6 grid grid-cols-[340px_minmax(0,1fr)_320px] gap-6">
                 <aside
@@ -413,13 +481,31 @@ onUnmounted(() => {
                             </div>
                         </button>
 
-                        <div v-if="!filteredChatList.length"
+                        <!-- 加载态 -->
+                        <div v-if="conversationsLoading"
+                            class="flex flex-col items-center justify-center py-12 text-slate-400">
+                            <div class="h-3 w-40 animate-pulse rounded-full bg-slate-200 mb-3"></div>
+                            <div class="h-3 w-28 animate-pulse rounded-full bg-slate-100"></div>
+                        </div>
+                        <!-- 错误态 -->
+                        <div v-else-if="conversationsError"
+                            class="flex flex-col items-center justify-center py-12 text-center text-slate-400">
+                            <AlertTriangle :size="28" class="text-amber-500 mb-3" />
+                            <div class="text-sm font-semibold text-slate-700">会话加载失败</div>
+                            <button @click="loadConversations()"
+                                class="mt-3 inline-flex items-center gap-1.5 rounded-full bg-slate-100 px-4 py-2 text-sm font-semibold text-slate-600 hover:bg-slate-200 transition-colors">
+                                <RefreshCw :size="14" /> 重试
+                            </button>
+                        </div>
+                        <!-- 空态 -->
+                        <div v-else-if="!filteredChatList.length"
                             class="flex h-full flex-col items-center justify-center text-center text-slate-400">
                             <div class="mb-4 rounded-full bg-slate-50 p-4">
-                                <Search :size="22" />
+                                <Search v-if="searchKeyword" :size="22" />
+                                <MessageSquare v-else :size="22" />
                             </div>
-                            <div class="text-sm font-semibold text-slate-700">没有匹配的会话</div>
-                            <div class="mt-2 text-xs">换个关键词试试，或者清空搜索。</div>
+                            <div class="text-sm font-semibold text-slate-700">{{ searchKeyword ? '没有匹配的会话' : '暂无聊天消息' }}</div>
+                            <div class="mt-2 text-xs">{{ searchKeyword ? '换个关键词试试' : '浏览商品时可直接联系卖家' }}</div>
                         </div>
                     </div>
                 </aside>
@@ -486,15 +572,23 @@ onUnmounted(() => {
                                 </template>
 
                                 <div class="max-w-[68%]">
-                                    <div class="rounded-[24px] px-4 py-3 text-sm leading-7 shadow-sm"
+                                    <div class="rounded-[24px] px-4 py-3 text-sm leading-7 shadow-sm relative"
                                         :class="message.type === 'me'
-                                            ? 'rounded-tr-md bg-emerald-600 text-white'
+                                            ? (message.status === 'failed' ? 'rounded-tr-md bg-rose-100 border border-rose-300 text-rose-700' : 'rounded-tr-md bg-emerald-600 text-white')
                                             : 'rounded-tl-md border border-slate-100 bg-white text-slate-700'">
                                         {{ message.content }}
+                                        <!-- 发送失败标记 -->
+                                        <span v-if="message.type === 'me' && message.status === 'failed'"
+                                            class="absolute -left-8 top-1/2 -translate-y-1/2 inline-flex h-6 w-6 items-center justify-center rounded-full bg-rose-500 text-white cursor-pointer"
+                                            title="重发这条消息"
+                                            @click="messageStore.retryMessage(message.id)">
+                                            <RefreshCw :size="12" />
+                                        </span>
                                     </div>
-                                    <div class="mt-2 px-2 text-[11px] text-slate-400"
-                                        :class="message.type === 'me' ? 'text-right' : 'text-left'">
-                                        {{ message.time }}
+                                    <div class="mt-2 px-2 text-[11px] flex items-center gap-2"
+                                        :class="message.type === 'me' ? 'justify-end text-right' : 'text-left'">
+                                        <span class="text-rose-500 font-semibold" v-if="message.status === 'failed'">发送失败</span>
+                                        <span class="text-slate-400">{{ message.time }}</span>
                                     </div>
                                 </div>
 
